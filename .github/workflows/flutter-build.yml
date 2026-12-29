@@ -156,6 +156,7 @@ jobs:
             rustdesk.sbom.json
 
   generate-bridge:
+    if: inputs.platforms != 'macos-retry'
     needs: [validate-update-metadata-keys]
     uses: ./.github/workflows/bridge.yml
     with:
@@ -889,7 +890,7 @@ jobs:
     if: ${{ inputs.platforms != 'android' }}
     name: ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
-    needs: [generate-bridge]
+    needs: [validate-update-metadata-keys]
     env:
       VCPKG_BINARY_SOURCES: ${{ inputs.upload-artifact && 'clear' || 'clear;x-gha,readwrite' }}
     strategy:
@@ -897,8 +898,8 @@ jobs:
       matrix:
         job: >-
           ${{ fromJSON(inputs.platforms == 'all' &&
-            '[{"target":"x86_64-apple-darwin","os":"macos-15-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"},{"target":"aarch64-apple-darwin","os":"macos-15","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]' ||
-            '[{"target":"aarch64-apple-darwin","os":"macos-15","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]') }}
+            '[{"target":"x86_64-apple-darwin","os":"macos-15-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"},{"target":"aarch64-apple-darwin","os":"macos-26","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]' ||
+            '[{"target":"aarch64-apple-darwin","os":"macos-26","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]') }}
     steps:
       - name: Require local signing certificate
         if: env.MACOS_SIGNING_MODE == 'local'
@@ -1011,6 +1012,8 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: bridge-artifact
+          run-id: 52541218740
+          github-token: ${{ github.token }}
           path: ./
 
       - name: Run the Dart tests
@@ -1369,6 +1372,7 @@ jobs:
           files: rustdesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-rustdesk-android:
+    if: inputs.platforms != 'macos-retry'
     needs: [generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}

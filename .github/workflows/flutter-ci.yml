@@ -1,5 +1,5 @@
 name: Full Flutter CI
-run-name: Signed ARM64 test build 1.5.1-5
+run-name: Signed macOS ARM64 test build 1.5.1-5
 on:
   workflow_dispatch:
 
@@ -8,12 +8,13 @@ jobs:
     if: github.ref == 'refs/heads/test/1.5.1-5-arm64' && github.repository == 'rlshukhov/rustdesk'
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
     with:
-      platforms: macos-android-arm64
+      platforms: macos-retry
       upload-artifact: true
       release-version: '1.5.1-5'
       android-version-code: '73'
-      require-android-signing: true
+      require-android-signing: false
       publish-release: false
