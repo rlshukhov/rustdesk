@@ -1055,7 +1055,7 @@ jobs:
           fi
           test -f "$VCPKG_ROOT/installed/arm64-osx/include/libavutil/attributes.h"
           for lib in avcodec avutil avformat aom vpx opus yuv; do
-            lipo -verify_arch arm64 "$VCPKG_ROOT/installed/arm64-osx/lib/lib$lib.a"
+            lipo "$VCPKG_ROOT/installed/arm64-osx/lib/lib$lib.a" -verify_arch arm64
           done
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
@@ -1089,7 +1089,7 @@ jobs:
           ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --skip-cargo
           APP=flutter/build/macos/Build/Products/Release/RustDesk.app
           for bin in "$APP/Contents/MacOS/"{RustDesk,service} "$APP/Contents/Frameworks/liblibrustdesk.dylib"; do
-            lipo -verify_arch arm64 "$bin"
+            lipo "$bin" -verify_arch arm64
           done
 
       - name: Test verified updates
