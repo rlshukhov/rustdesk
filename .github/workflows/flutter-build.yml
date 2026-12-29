@@ -898,8 +898,8 @@ jobs:
       matrix:
         job: >-
           ${{ fromJSON(inputs.platforms == 'all' &&
-            '[{"target":"x86_64-apple-darwin","os":"macos-15-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"},{"target":"aarch64-apple-darwin","os":"xcode-27","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]' ||
-            '[{"target":"aarch64-apple-darwin","os":"xcode-27","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]') }}
+            '[{"target":"x86_64-apple-darwin","os":"macos-26-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"},{"target":"aarch64-apple-darwin","os":"macos-26-intel","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]' ||
+            '[{"target":"aarch64-apple-darwin","os":"macos-26-intel","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]') }}
     steps:
       - name: Require local signing certificate
         if: env.MACOS_SIGNING_MODE == 'local'
@@ -955,7 +955,10 @@ jobs:
 
       - name: Install build runtime
         run: |
-          brew install llvm create-dmg
+          LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$LIBCLANG_PATH/libclang.dylib"
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install create-dmg
           # pkg-config may already be installed on the runner.
           if command -v pkg-config &>/dev/null; then
               echo "pkg-config is already installed"
@@ -1030,7 +1033,7 @@ jobs:
       - name: Install vcpkg dependencies
         run: |
           if ! $VCPKG_ROOT/vcpkg \
-            install \
+            install --triplet arm64-osx \
             --x-install-root="$VCPKG_ROOT/installed"; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
@@ -1063,8 +1066,18 @@ jobs:
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
             echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           fi
+          export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
           export FLUTTER_XCODE_MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
-          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+          FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
+          cargo build --locked --target aarch64-apple-darwin --features "$FEATURES" --release
+          mkdir -p target/release
+          cp target/aarch64-apple-darwin/release/{liblibrustdesk.dylib,service} target/release/
+          sed -i '' "s/^    mac_arch = .*/    mac_arch = 'arm64'/;s/FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES/FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO/" build.py
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --skip-cargo
+          APP=flutter/build/macos/Build/Products/Release/RustDesk.app
+          for bin in "$APP/Contents/MacOS/"{RustDesk,service} "$APP/Contents/Frameworks/liblibrustdesk.dylib"; do
+            lipo -verify_arch arm64 "$bin"
+          done
 
       - name: Test verified updates
         if: env.PUBLISH_UPDATE_METADATA == 'true'
