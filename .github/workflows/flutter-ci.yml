@@ -1,25 +1,19 @@
 name: Full Flutter CI
-
+run-name: Signed ARM64 test build 1.5.1-5
 on:
   workflow_dispatch:
-  # Full application builds are manual; checks.yml handles push and PR checks.
-  # pull_request:
-  #   paths-ignore:
-  #   - "docs/**"
-  #   - "README.md"
-  # push:
-  #   branches:
-  #     - master
-  #   paths-ignore:
-  #     - ".github/**"
-  #     - "docs/**"
-  #     - "README.md"
-  #     - "res/**"
-  #     - "appimage/**"
-  #     - "flatpak/**"
 
 jobs:
   run-ci:
+    if: github.ref == 'refs/heads/test/1.5.1-5-arm64' && github.repository == 'rlshukhov/rustdesk'
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
     with:
-      upload-artifact: false
+      platforms: macos-android-arm64
+      upload-artifact: true
+      release-version: '1.5.1-5'
+      android-version-code: '73'
+      require-android-signing: true
+      publish-release: false
