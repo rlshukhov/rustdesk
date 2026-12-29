@@ -12,6 +12,14 @@ on:
         description: 'Android versionCode, greater than every previously published build'
         required: true
         type: string
+      macos-runner:
+        description: 'Mac build machine (both produce Apple Silicon ARM64)'
+        required: true
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
       prerelease:
         description: Mark as a prerelease
         type: boolean
@@ -32,6 +40,15 @@ jobs:
         env:
           SOURCE_REF: ${{ github.ref }}
         run: test "$SOURCE_REF" = refs/heads/master
+
+      - name: Validate macOS runner
+        env:
+          MACOS_RUNNER: ${{ inputs.macos-runner }}
+        run: |
+          case "$MACOS_RUNNER" in
+            macos-26|macos-26-intel) ;;
+            *) exit 1 ;;
+          esac
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -94,6 +111,7 @@ jobs:
     secrets: inherit
     with:
       platforms: macos-android-arm64
+      macos-runner: ${{ inputs.macos-runner }}
       upload-artifact: true
       release-version: ${{ inputs.version }}
       android-version-code: ${{ inputs.android-version-code }}

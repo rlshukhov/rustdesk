@@ -33,6 +33,12 @@ select master, enter the version without v (X.Y.Z or X.Y.Z-N) and an Android
 versionCode greater than every previously released base build number. Choose
 whether this is a prerelease. Runs against other branches are rejected.
 
+Select macos-26 for a native Apple Silicon build. If the ARM64 queue is full,
+select macos-26-intel on a new run after the previous run stops. Both choices
+produce an ARM64 DMG with the same signing identity. On Intel, host tests run
+as x86_64. The app, service and Rust library are checked for ARM64 before
+packaging. Each run builds its own bridge from the selected commit.
+
 VersionName is the supplied version. Flutter adds +2000 to the supplied base
 versionCode for the ARM64 split APK. Continue using this APK variant for updates.
 The base code must also exceed the number in pubspec.yaml; leave room for the
