@@ -1670,7 +1670,8 @@ impl Client {
         // callers fall back to a fresh relay connection rather than proceeding on that channel.
         // Without a trusted identity (absent, or unverifiable under our configured root) no
         // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
-        // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
+        // DTLS-encrypted but reported unsecured. TCP/UDP/relay fail closed the same way once a
+        // trusted identity is established: a peer that cannot prove it is not offered plaintext.
         let is_webrtc = conn.is_webrtc();
         let mut sign_pk = None;
         let mut option_pk = None;
@@ -1752,31 +1753,37 @@ impl Client {
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
                                 }
                                 log::error!("Handshake failed: sign failure");
-                                conn.send(&Message::new()).await?;
+                                bail!("Handshake failed: the peer signed another ID");
                             }
                         } else {
                             if is_webrtc {
                                 bail!("WebRTC peer identity could not be verified (refusing unbound channel)");
                             }
-                            // fall back to non-secure connection in case pk mismatch
-                            log::info!("pk mismatch, fall back to non-secure");
+                            // The empty key still has the peer register its key again, in case
+                            // the server holds a stale one, so a later attempt can verify. A KCP
+                            // stream only queues what it sends, and dropping it stops the queue.
+                            log::error!("Handshake failed: the peer's identity could not be verified");
                             let mut msg_out = Message::new();
                             msg_out.set_public_key(PublicKey::new());
                             conn.send(&msg_out).await?;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            // `Client::start` adds ": Please try later" to an error that starts
+                            // with `Failed`, and the UI translates that part.
+                            bail!("Failed to verify the peer's identity");
                         }
                     } else {
                         if is_webrtc {
                             bail!("WebRTC handshake received an unexpected message type");
                         }
                         log::error!("Handshake failed: invalid message type");
-                        conn.send(&Message::new()).await?;
+                        bail!("Handshake failed: invalid message type");
                     }
                 } else {
                     if is_webrtc {
                         bail!("WebRTC handshake received a malformed message");
                     }
                     log::error!("Handshake failed: invalid message format");
-                    conn.send(&Message::new()).await?;
+                    bail!("Handshake failed: invalid message format");
                 }
             }
             None => {
@@ -1860,6 +1867,7 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
+        crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
@@ -4648,6 +4656,7 @@ pub async fn handle_hash(
     password_preset: &str,
     hash: Hash,
     interface: &impl Interface,
+    trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> bool {
     lc.write().unwrap().hash = hash.clone();
@@ -4766,7 +4775,19 @@ pub async fn handle_hash(
         hasher.finalize()[..].into()
     };
 
-    send_login(lc.clone(), String::new(), String::new(), password, peer).await;
+    if let Err(error) = send_login(
+        lc.clone(),
+        String::new(),
+        String::new(),
+        password,
+        trust,
+        peer,
+    )
+    .await
+    {
+        interface.on_error(&error.to_string());
+        return false;
+    }
     lc.write().unwrap().hash = hash;
     true
 }
@@ -4810,13 +4831,15 @@ async fn send_login(
     os_username: String,
     os_password: String,
     password: Vec<u8>,
+    trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
-) {
+) -> ResultType<()> {
     let msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
-    allow_err!(peer.send(&msg_out).await);
+    let msg_out = trust.login(msg_out).await?;
+    peer.send(&msg_out).await
 }
 
 /// Handle login request made from ui.
@@ -4835,8 +4858,9 @@ pub async fn handle_login_from_ui(
     os_password: String,
     password: String,
     remember: bool,
+    trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
-) {
+) -> ResultType<()> {
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
@@ -4861,7 +4885,15 @@ pub async fn handle_login_from_ui(
     hasher2.update(&lc.read().unwrap().hash.challenge);
     hash_password = hasher2.finalize()[..].to_vec();
 
-    send_login(lc.clone(), os_username, os_password, hash_password, peer).await;
+    send_login(
+        lc.clone(),
+        os_username,
+        os_password,
+        hash_password,
+        trust,
+        peer,
+    )
+    .await
 }
 
 async fn send_switch_login_request(
@@ -4896,13 +4928,20 @@ pub trait Interface: Send + Clone + 'static + Sized {
     fn on_error(&self, err: &str) {
         self.msgbox("error", "Error", err, "");
     }
-    async fn handle_hash(&self, pass: &str, hash: Hash, peer: &mut Stream) -> bool;
+    async fn handle_hash(
+        &self,
+        pass: &str,
+        hash: Hash,
+        trust: &mut crate::trusted_devices::client::Session,
+        peer: &mut Stream,
+    ) -> bool;
     async fn handle_login_from_ui(
         &self,
         os_username: String,
         os_password: String,
         password: String,
         remember: bool,
+        trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
     );
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
@@ -5748,6 +5787,10 @@ mod webrtc_race_tests {
 }
 
 #[cfg(test)]
+#[path = "client/tests/trusted_devices_tests.rs"]
+mod trusted_devices_tests;
+
+#[cfg(test)]
 mod kx_tests {
     use super::*;
     use hbb_common::{
@@ -5883,5 +5926,49 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_a_peer_that_cannot_prove_the_vouched_identity_gets_no_session() {
+        let (rs_pk, rs_sk) = sign::gen_keypair();
+        let (vouched_pk, _) = sign::gen_keypair();
+        let (_, other_sk) = sign::gen_keypair();
+        let id_pk = |pk: &[u8]| {
+            IdPk {
+                id: PEER_ID.to_owned(),
+                pk: pk.to_vec().into(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+        let signed_id_pk = sign::sign(&id_pk(&vouched_pk.0), &rs_sk);
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let peer = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut s = FramedStream::from(stream, addr);
+            let (our_pk_b, _) = box_::gen_keypair();
+            let mut msg = Message::new();
+            msg.set_signed_id(SignedId {
+                id: sign::sign(&id_pk(&our_pk_b.0), &other_sk).into(),
+                ..Default::default()
+            });
+            s.send(&msg).await.unwrap();
+            let bytes = s.next().await.unwrap().unwrap();
+            Message::parse_from_bytes(&bytes).unwrap()
+        });
+        let mut conn = Stream::Tcp(FramedStream::new(host, None, 3000).await.unwrap());
+        let res =
+            Client::secure_connection(PEER_ID, signed_id_pk, &crate::encode64(rs_pk.0), &mut conn)
+                .await;
+        assert!(res.is_err());
+        drop(conn);
+        // An empty key, so a peer behind a stale registration registers its key again.
+        let reply = peer.await.unwrap();
+        assert!(matches!(reply.union,
+            Some(message::Union::PublicKey(pk)) if pk.asymmetric_value.is_empty()));
     }
 }

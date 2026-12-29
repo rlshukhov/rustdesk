@@ -822,5 +822,16 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("AWDL was already disabled; RustDesk will leave it unchanged.", ""),
         ("AWDL is paused for incoming sessions.", ""),
         ("Use native macOS video capture", ""),
+        ("Trust duration (days)", "Güven süresi (gün)"),
+        ("Renew trust", "Güveni yenile"),
+        ("Forever", "Sonsuza dek"),
+        ("RustDesk storage", "RustDesk depolama alanı"),
+        ("Other folders", "Diğer klasörler"),
+        ("Choose which folder remote devices can access.", "Uzak cihazların erişebileceği klasörü seçin."),
+        ("android-logs-folder-tip", "Günlük dosyalarını depolamak için Android → media konumunu seçin."),
+        ("Choose folder", "Klasör seç"),
+        ("Please select Android → media.", "Lütfen Android → media konumunu seçin."),
+        ("Keyboard mode", "Klavye modu"),
+        ("Close other connections to the same device when the last remote desktop window closes", ""),
     ].iter().cloned().collect();
 }

@@ -169,6 +169,9 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_transfer_enabled_peer: bool,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
+    /// Held until this connection turns out to be a session, which is in `CLIENTS` from its
+    /// `Login` on, or the clipboard service, which has nothing to do with the window.
+    attaching: Option<std::sync::Arc<()>>,
 }
 
 lazy_static::lazy_static! {
@@ -302,7 +305,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             .read()
             .unwrap()
             .iter()
-            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal)
+            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal && v.port_forward.is_empty())
             .next()
             .is_none()
         {
@@ -562,6 +565,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     {
                                         self.file_transfer_enabled = _file_transfer_enabled;
                                     }
+                                    self.attaching = None;
                                     self.running = true;
                                     break;
                                 }
@@ -675,6 +679,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardNonFile(_) => {
+                                    self.attaching = None;
                                     match crate::clipboard::check_clipboard_cm() {
                                         Ok(multi_clipoards) => {
                                             let mut raw_contents = bytes::BytesMut::new();
@@ -812,7 +817,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         }
     }
 
-    async fn ipc_task(stream: Connection, cm: ConnectionManager<T>) {
+    async fn ipc_task(stream: Connection, cm: ConnectionManager<T>, attaching: std::sync::Arc<()>) {
         log::debug!("ipc task begin");
         let (tx, rx) = mpsc::unbounded_channel::<Data>();
         let mut task_runner = Self {
@@ -828,6 +833,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             #[cfg(target_os = "windows")]
             file_transfer_enabled_peer: false,
             read_jobs: Vec::new(),
+            attaching: Some(attaching),
         };
 
         while task_runner.running {
@@ -843,6 +849,28 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+type StopRequest = tokio::sync::oneshot::Sender<bool>;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+lazy_static::lazy_static! {
+    static ref STOP_IPC: std::sync::Mutex<Option<UnboundedSender<StopRequest>>> = Default::default();
+}
+
+/// Has to be asked before the window closes because no session is left. False if one has come in
+/// meanwhile: the window stays. After true no session can attach any more, so that the server
+/// starts a new connection manager for the next one instead of losing it with this process.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn stop_ipc_if_idle() -> bool {
+    let Some(stop) = STOP_IPC.lock().unwrap().clone() else {
+        return true;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    stop.send(tx).ok();
+    // Without an answer nobody is listening any more.
+    rx.blocking_recv().unwrap_or(true)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
     #[cfg(target_os = "windows")]
@@ -855,27 +883,54 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         *lock = Some(enabled);
     }
     match ipc::new_listener("_cm").await {
-        Ok(mut incoming) => {
-            while let Some(result) = incoming.next().await {
-                match result {
-                    Ok(stream) => {
-                        log::debug!("Got new connection");
-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                            Connection::new(stream),
-                            cm.clone(),
-                        ));
-                    }
-                    Err(err) => {
-                        log::error!("Couldn't get cm client: {:?}", err);
-                    }
-                }
-            }
+        Ok(incoming) => {
+            // The window closes then, which ends the process.
+            return accept_sessions(incoming, cm).await;
         }
         Err(err) => {
             log::error!("Failed to start cm ipc server: {}", err);
         }
     }
     quit_cm();
+}
+
+/// Returns when `stop_ipc_if_idle` has been answered with true.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn accept_sessions<T: InvokeUiCM>(
+    mut incoming: parity_tokio_ipc::Incoming,
+    cm: ConnectionManager<T>,
+) {
+    let (tx_stop, mut rx_stop) = mpsc::unbounded_channel::<StopRequest>();
+    *STOP_IPC.lock().unwrap() = Some(tx_stop);
+    let attaching = std::sync::Arc::new(());
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = incoming.next() => match result {
+                Ok(stream) => {
+                    log::debug!("Got new connection");
+                    tokio::spawn(IpcTaskRunner::<T>::ipc_task(
+                        Connection::new(stream),
+                        cm.clone(),
+                        attaching.clone(),
+                    ));
+                }
+                Err(err) => {
+                    log::error!("Couldn't get cm client: {:?}", err);
+                }
+            },
+            Some(reply) = rx_stop.recv() => {
+                let idle = std::sync::Arc::strong_count(&attaching) == 1
+                    && CLIENTS.read().unwrap().values().all(|c| c.disconnected);
+                if idle {
+                    drop(incoming);
+                    reply.send(true).ok();
+                    return;
+                }
+                reply.send(false).ok();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -968,6 +1023,19 @@ pub async fn start_listen<T: InvokeUiCM>(
         }
     }
     cm.remove_connection(current_id, true);
+    for job in &mut write_jobs {
+        if let Err(error) = job.cancel_document().await {
+            const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration =
+                std::time::Duration::from_secs(60);
+            hbb_common::throttled_log!(
+                CLEANUP_ERROR_LOG_INTERVAL,
+                warn,
+                "Failed to clean up document transfer {} on disconnect: {}",
+                job.id(),
+                error
+            );
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -1006,7 +1074,7 @@ async fn handle_fs(
             _ => None,
         };
         if let Some((path, id, file_num, allow_empty)) = checked {
-            if !crate::common::is_peer_path_allowed(path, allow_empty) {
+            if !crate::common::is_peer_path_allowed_async(path, allow_empty).await {
                 log::warn!("Reject file operation outside the app workspace: {}", path);
                 if id >= 0 {
                     send_raw(fs::new_error(id, "Permission denied", file_num), tx);
@@ -1018,12 +1086,10 @@ async fn handle_fs(
             let destination = std::path::Path::new(path)
                 .parent()
                 .map(|parent| parent.join(new_name));
-            let allowed = destination
-                .as_deref()
-                .and_then(std::path::Path::to_str)
-                .map_or(false, |path| {
-                    crate::common::is_peer_path_allowed(path, false)
-                });
+            let allowed = match destination.as_deref().and_then(std::path::Path::to_str) {
+                Some(path) => crate::common::is_peer_path_allowed_async(path, false).await,
+                None => false,
+            };
             if !allowed {
                 log::warn!(
                     "Reject rename destination outside the app workspace: {:?}",
@@ -1102,6 +1168,12 @@ async fn handle_fs(
         }
         ipc::FS::CancelWrite { id } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
+                #[cfg(target_os = "android")]
+                let mut job = job;
+                #[cfg(target_os = "android")]
+                if let Err(error) = job.cancel_document().await {
+                    send_raw(fs::new_error(id, error, job.file_num()), tx);
+                }
                 job.remove_download_file();
                 if let Some(tx) = tx_log {
                     if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
@@ -1112,13 +1184,41 @@ async fn handle_fs(
         }
         ipc::FS::WriteDone { id, file_num } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
-                job.modify_time();
+                #[cfg(target_os = "android")]
+                let mut job = job;
+                #[cfg(target_os = "android")]
+                if let Err(error) = job.finish_document().await {
+                    let error = error.to_string();
+                    tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &error)));
+                    send_raw(fs::new_error(id, error, file_num), tx);
+                    return;
+                }
+                if let Err(err) = job.finish_upload_file() {
+                    let err = err.to_string();
+                    tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
+                    send_raw(fs::new_error(id, err, file_num), tx);
+                    return;
+                }
                 send_raw(fs::new_done(id, file_num), tx);
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
             }
         }
         ipc::FS::WriteError { id, file_num, err } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
+                #[cfg(target_os = "android")]
+                let mut job = job;
+                #[cfg(target_os = "android")]
+                if let Err(error) = job.cancel_document().await {
+                    const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration =
+                        std::time::Duration::from_secs(60);
+                    hbb_common::throttled_log!(
+                        CLEANUP_ERROR_LOG_INTERVAL,
+                        warn,
+                        "Failed to clean up document transfer {}: {}",
+                        id,
+                        error
+                    );
+                }
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
                 send_raw(fs::new_error(job.id(), err, file_num), tx);
             }
@@ -1169,7 +1269,20 @@ async fn handle_fs(
                 if let Some(file) = job.files().get(file_num as usize) {
                     if let fs::DataSource::FilePath(p) = &job.data_source {
                         let path = get_string(&fs::TransferJob::join(p, &file.name));
-                        match is_write_need_confirmation(is_resume, &path, &digest) {
+                        #[cfg(target_os = "android")]
+                        let digest_result = if fs::android::is_path(path.as_ref()) {
+                            spawn_blocking(move || {
+                                is_write_need_confirmation(is_resume, &path, &digest)
+                            })
+                            .await
+                            .map_err(hbb_common::anyhow::Error::from)
+                            .and_then(|result| result)
+                        } else {
+                            is_write_need_confirmation(is_resume, &path, &digest)
+                        };
+                        #[cfg(not(target_os = "android"))]
+                        let digest_result = is_write_need_confirmation(is_resume, &path, &digest);
+                        match digest_result {
                             Ok(digest_result) => {
                                 job.set_digest(file_size, last_modified);
                                 match digest_result {
@@ -1598,7 +1711,11 @@ async fn read_empty_dirs(dir: &str, include_hidden: bool, tx: &UnboundedSender<D
 async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
     let path = {
         if dir.is_empty() {
-            Config::get_home()
+            #[cfg(target_os = "android")]
+            let home = fs::get_path(&fs::get_home_as_string());
+            #[cfg(not(target_os = "android"))]
+            let home = Config::get_home();
+            home
         } else {
             fs::get_path(dir)
         }
@@ -1676,6 +1793,14 @@ async fn remove_dir(path: String, id: i32, recursive: bool, tx: &UnboundedSender
     let path = fs::get_path(&path);
     handle_result(
         spawn_blocking(move || {
+            #[cfg(target_os = "android")]
+            if fs::android::is_path(&path) {
+                return if recursive {
+                    fs::android::remove_empty_tree(&fs::get_string(&path))
+                } else {
+                    fs::android::remove_empty_dir(&fs::get_string(&path))
+                };
+            }
             if recursive {
                 fs::remove_all_empty_dir(&path)
             } else {
@@ -1780,8 +1905,89 @@ mod tests {
 
     use crate::ipc::Data;
     use base::message_proto::{FileDirectory, Message};
-    use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
+    use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel, time};
     use std::fs;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manager_closes_only_without_a_session() -> ResultType<()> {
+        use parity_tokio_ipc::{dummy_endpoint, Endpoint};
+
+        #[derive(Clone)]
+        struct NoUi;
+        impl InvokeUiCM for NoUi {
+            fn add_connection(&self, _: &Client) {}
+            fn remove_connection(&self, _: i32, _: bool) {}
+            fn new_message(&self, _: i32, _: String) {}
+            fn change_theme(&self, _: String) {}
+            fn change_language(&self) {}
+            fn show_elevation(&self, _: bool) {}
+            fn update_voice_call_state(&self, _: &Client) {}
+            fn file_transfer_log(&self, _: &str, _: &str) {}
+        }
+        async fn window_closes() -> bool {
+            spawn_blocking(stop_ipc_if_idle).await.unwrap()
+        }
+
+        let endpoint = dummy_endpoint();
+        let incoming = Endpoint::new(endpoint.clone()).incoming()?;
+        let cm = ConnectionManager { ui_handler: NoUi };
+        tokio::spawn(accept_sessions(incoming, cm));
+        while STOP_IPC.lock().unwrap().is_none() {
+            time::sleep(time::Duration::from_millis(1)).await;
+        }
+
+        let mut session = ipc::ConnectionTmpl::new(Endpoint::connect(&endpoint).await?);
+        time::sleep(time::Duration::from_millis(100)).await; // until the listener has seen it
+        assert!(!window_closes().await, "connected, no login yet");
+        session
+            .send(&Data::Login {
+                id: 7,
+                is_file_transfer: false,
+                is_view_camera: false,
+                is_terminal: true,
+                peer_id: "".to_owned(),
+                name: "".to_owned(),
+                avatar: "".to_owned(),
+                authorized: true,
+                port_forward: "".to_owned(),
+                keyboard: false,
+                clipboard: false,
+                audio: false,
+                file: false,
+                file_transfer_enabled: false,
+                restart: false,
+                recording: false,
+                block_input: false,
+                from_switch: false,
+                privacy_mode: false,
+            })
+            .await?;
+        time::timeout(time::Duration::from_secs(10), async {
+            while get_clients_length() == 0 {
+                time::sleep(time::Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert!(!window_closes().await, "logged in");
+        drop(session);
+        time::timeout(time::Duration::from_secs(10), async {
+            while !window_closes().await {
+                time::sleep(time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        // The next session needs another manager. Windows closes the pipe a moment after the answer.
+        time::timeout(time::Duration::from_secs(10), async {
+            while Endpoint::connect(&endpoint).await.is_ok() {
+                time::sleep(time::Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        #[cfg(unix)]
+        fs::remove_file(endpoint)?;
+        Ok(())
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]
@@ -1847,5 +2053,54 @@ mod tests {
                 _ => panic!("unexpected data"),
             }
         });
+    }
+
+    // A directory sits where the uploaded file has to go, so it cannot be put in place.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn upload_ends_with_an_error_when_its_file_cannot_be_saved() {
+        let dest = std::env::temp_dir().join(format!("rd_cm_upload_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dest.join("a").join("keep")).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let (tx_log, mut rx_log) = unbounded_channel();
+        let (mut write_jobs, mut read_jobs) = (Vec::new(), Vec::new());
+        for msg in [
+            ipc::FS::NewWrite {
+                path: dest.to_string_lossy().into_owned(),
+                id: 1,
+                file_num: 0,
+                files: vec![("a".to_owned(), 0)],
+                overwrite_detection: false,
+                total_size: 1,
+                conn_id: 0,
+            },
+            ipc::FS::WriteBlock {
+                id: 1,
+                file_num: 0,
+                data: b"a".to_vec().into(),
+                compressed: false,
+            },
+            ipc::FS::WriteDone { id: 1, file_num: 0 },
+        ] {
+            handle_fs(msg, &mut write_jobs, &mut read_jobs, &tx, Some(&tx_log), 0).await;
+        }
+        let _ = fs::remove_dir_all(&dest);
+
+        let Ok(Data::RawMessage(bytes)) = rx.try_recv() else {
+            panic!("no reply");
+        };
+        let reply = Message::parse_from_bytes(&bytes).unwrap();
+        let response = reply.file_response();
+        assert!(!response.has_done());
+        assert!(response.error().error.starts_with("Failed to save "));
+        let log: serde_json::Value = serde_json::from_str(&rx_log.try_recv().unwrap()).unwrap();
+        assert_eq!(log["done"], false);
+        assert!(log["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to save "));
+        // A later Done or success entry would replace the error on both sides.
+        assert!(rx.try_recv().is_err());
+        assert!(rx_log.try_recv().is_err());
     }
 }

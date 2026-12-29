@@ -90,6 +90,7 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
+    pub is_kcp: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -648,6 +649,7 @@ pub fn check_zombie() {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[tokio::main]
 pub async fn start_server(_is_server: bool) {
+    allow_err!(crate::trusted_devices::initialize());
     crate::RendezvousMediator::start_all().await;
 }
 
@@ -712,6 +714,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         wait_initial_config_sync().await;
+        allow_err!(crate::trusted_devices::initialize());
         #[cfg(target_os = "windows")]
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
@@ -725,11 +728,21 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                         match data {
                             Data::SyncConfig(Some(configs)) => {
                                 let (config, config2) = *configs;
-                                if Config::set(config) {
-                                    log::info!("config synced");
-                                }
-                                if Config2::set(config2) {
-                                    log::info!("config2 synced");
+                                #[cfg(target_os = "windows")]
+                                allow_err!(
+                                    crate::trusted_devices::config::update(move || {
+                                        crate::trusted_devices::config::sync_config(config, config2)
+                                    })
+                                    .await
+                                );
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    if Config::set(config) {
+                                        log::info!("config synced");
+                                    }
+                                    if Config2::set(config2) {
+                                        log::info!("config2 synced");
+                                    }
                                 }
                             }
                             _ => {}
@@ -803,15 +816,14 @@ async fn wait_initial_config_sync() {
 
     // Non-server process should not block startup, but still keeps background sync/watch alive.
     if !crate::is_server() {
-        tokio::spawn(async move {
-            sync_and_watch_config_dir(None).await;
-        });
+        tokio::spawn(async move { while sync_and_watch_config_dir(None).await {} });
         return;
     }
 
     let (sync_done_tx, mut sync_done_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        sync_and_watch_config_dir(Some(sync_done_tx)).await;
+        let mut sync_done_tx = Some(sync_done_tx);
+        while sync_and_watch_config_dir(sync_done_tx.take()).await {}
     });
 
     // Server process waits up to N seconds for initial root->local sync to reduce stale-start window.
@@ -827,8 +839,24 @@ async fn wait_initial_config_sync() {
     }
 }
 
+/// With fast user switching, every logged-in user keeps a `--server`, and root's service only syncs
+/// with the user at the console. Time spent switched away must not use up the attempts.
+#[cfg(target_os = "macos")]
+async fn wait_until_at_console() {
+    if crate::ipc::is_current_user_active() {
+        return;
+    }
+    log::info!("another session has the console, config sync waits until this user is back");
+    while !crate::ipc::is_current_user_active() {
+        hbb_common::sleep(1.0).await;
+    }
+    log::info!("back at the console, syncing config with root");
+}
+
+/// Returns true on macOS when another session took the console after the sync: the caller starts
+/// over, so root's config is pulled again before this copy, changed meanwhile, could overwrite it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) {
+async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
     let mut cfg0 = (Config::get(), Config2::get());
     let mut synced = false;
     let mut is_root_config_empty = false;
@@ -838,7 +866,9 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
     use hbb_common::sleep;
     for i in 1..=tries {
         sleep(i as f32 * CONFIG_SYNC_INTERVAL_SECS).await;
-        match crate::ipc::connect_service(1000).await {
+        #[cfg(target_os = "macos")]
+        wait_until_at_console().await;
+        match crate::ipc::connect_root_service(1000).await {
             Ok(mut conn) => {
                 if !synced {
                     if conn.send(&Data::SyncConfig(None)).await.is_ok() {
@@ -850,16 +880,25 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                     #[cfg(target_os = "macos")]
                                     let _chk_pk = crate::CheckIfResendPk::new();
                                     if !config.is_empty() {
-                                        if cfg0.0 != config {
-                                            cfg0.0 = config.clone();
-                                            Config::set(config);
-                                            log::info!("sync config from root");
+                                        let result =
+                                            crate::trusted_devices::config::update(move || {
+                                                crate::trusted_devices::config::sync_config(
+                                                    config.clone(),
+                                                    config2.clone(),
+                                                )?;
+                                                Ok((config, config2))
+                                            })
+                                            .await;
+                                        match result {
+                                            Ok(configs) => cfg0 = configs,
+                                            Err(error) => {
+                                                crate::trusted_devices::config::log_sync_error(
+                                                    error,
+                                                );
+                                                continue;
+                                            }
                                         }
-                                        if cfg0.1 != config2 {
-                                            cfg0.1 = config2.clone();
-                                            Config2::set(config2);
-                                            log::info!("sync config2 from root");
-                                        }
+                                        log::info!("sync config from root");
                                     } else {
                                         // only on macos, because this issue was only reproduced on macos
                                         #[cfg(target_os = "macos")]
@@ -889,6 +928,10 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
 
                 loop {
                     sleep(CONFIG_SYNC_INTERVAL_SECS).await;
+                    #[cfg(target_os = "macos")]
+                    if !crate::ipc::is_current_user_active() {
+                        return true;
+                    }
                     let cfg = (Config::get(), Config2::get());
                     let should_sync = cfg != cfg0 || (is_root_config_empty && !cfg.0.is_empty());
                     if should_sync {
@@ -900,7 +943,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                         match conn.send(&Data::SyncConfig(Some(cfg.clone().into()))).await {
                             Err(e) => {
                                 log::error!("sync config to root failed: {}", e);
-                                match crate::ipc::connect_service(1000).await {
+                                match crate::ipc::connect_root_service(1000).await {
                                     Ok(mut _conn) => {
                                         conn = _conn;
                                         log::info!("reconnected to ipc_service");
@@ -909,9 +952,18 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                 }
                             }
                             _ => {
-                                cfg0 = cfg;
-                                conn.next_timeout(1000).await.ok();
-                                is_root_config_empty = false;
+                                match conn.next_timeout(1000).await {
+                                    Ok(Some(Data::SyncConfig(None))) => {
+                                        cfg0 = cfg;
+                                        is_root_config_empty = false;
+                                    }
+                                    Ok(Some(Data::SecurityConfigError(error))) => {
+                                        crate::trusted_devices::config::log_sync_error(error)
+                                    }
+                                    _ => crate::trusted_devices::config::log_sync_error(
+                                        "Host did not confirm configuration sync",
+                                    ),
+                                }
                             }
                         }
                     }
@@ -927,13 +979,23 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
         let _ = tx.send(());
     }
     log::warn!("skipped config sync");
+    false
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn stop_main_window_process() {
+    const IPC_TIMEOUT_MS: u64 = 1_000;
     // this may also kill another --server process,
     // but --server usually can be auto restarted by --service, so it is ok
-    if let Ok(mut conn) = crate::ipc::connect(1000, "").await {
+    if let Ok(mut conn) = crate::ipc::connect(IPC_TIMEOUT_MS, "").await {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if unsafe { hbb_common::libc::geteuid() } != 0 && crate::platform::is_installed() {
+            allow_err!(
+                conn.send_takeover_close(IPC_TIMEOUT_MS).await,
+                "Main IPC takeover failed"
+            );
+            return;
+        }
         conn.send(&crate::ipc::Data::Close).await.ok();
     }
     #[cfg(windows)]

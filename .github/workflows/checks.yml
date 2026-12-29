@@ -60,5 +60,6 @@ jobs:
             .github/workflows/flutter-tag.yml \
             .github/workflows/flutter-build.yml \
             .github/workflows/bridge.yml \
+            .github/workflows/macos-signing-check.yml \
             .github/workflows/release.yml \
             .github/workflows/release-notes.yml

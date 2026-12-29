@@ -21,6 +21,7 @@ import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
+import 'wheel_notch_accumulator.dart';
 import '../common.dart';
 import '../consts.dart';
 
@@ -462,6 +463,11 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  // Android speeds up a wheel turned fast, to up to four notches a notch:
+  // there an event of a notch or more goes the old way, one step.
+  final _wheelNotchParts = WheelNotchAccumulator(maxNotches: 1);
+  static Future<void>? _androidScrollFactorRead;
+  static double? _androidScrollFactor;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -520,6 +526,8 @@ class InputModel {
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
     _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
+    // Read before the first wheel event, which would otherwise go unsummed.
+    if (isAndroid) _androidWheelScrollFactor();
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
@@ -645,7 +653,7 @@ class InputModel {
       if (!alt) {
         alt = true;
       }
-      toReleaseKeys.lastLAltKeyEvent = upEvent(e);
+      toReleaseKeys.lastRAltKeyEvent = upEvent(e);
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       if (!ctrl) {
         ctrl = true;
@@ -1459,6 +1467,7 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _wheelNotchParts.reset();
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -1976,6 +1985,7 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
+      if (isAndroid && _sendWheelNotchParts(e.scrollDelta)) return;
       final rawDx = e.scrollDelta.dx;
       final rawDy = e.scrollDelta.dy;
       final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
@@ -2019,6 +2029,34 @@ class InputModel {
           sessionId: sessionId,
           msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
+  }
+
+  /// Sends the whole notches that partial-notch wheel events add up to.
+  /// Returns false for an event of a whole notch, left to the code above.
+  bool _sendWheelNotchParts(Offset delta) {
+    final notch = _androidWheelScrollFactor();
+    if (notch == null) return false;
+    final steps = _wheelNotchParts.add(delta, notch);
+    if (steps == null) return false;
+    // One message per step, as the old path sends: an Android peer swipes once
+    // per message, whatever its size.
+    for (var i = 0; i < steps.x.abs() + steps.y.abs(); i++) {
+      bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg:
+              '{"type": "wheel", "x": "${-steps.x.sign}", "y": "${-steps.y.sign}"}');
+    }
+    return true;
+  }
+
+  /// The embedder's scroll factor in logical pixels: null until it has been
+  /// read, or below Android 8.
+  static double? _androidWheelScrollFactor() {
+    _androidScrollFactorRead ??= platformFFI
+        .invokeMethodWithResult<double>('get_scroll_factor')
+        .then((v) => _androidScrollFactor = v,
+            onError: (_) => _androidScrollFactorRead = null);
+    return _androidScrollFactor;
   }
 
   void refreshMousePos() => handleMouse({

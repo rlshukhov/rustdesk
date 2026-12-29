@@ -951,6 +951,13 @@ pub fn fix_key_down_timeout_at_exit() {
     log::info!("fix_key_down_timeout_at_exit");
 }
 
+pub fn release_pressed_keys() {
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(|| fix_key_down_timeout(true));
+    #[cfg(not(target_os = "macos"))]
+    fix_key_down_timeout(true);
+}
+
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn clear_remapped_keycode() {
@@ -1299,7 +1306,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         #[cfg(target_os = "macos")]
         en.reset_flag();
         for ref ck in evt.modifiers.iter() {
-            if let Some(key) = KEY_MAP.get(&ck.value()) {
+            if let Some(key) = MODIFIER_MAP.get(&ck.value()) {
                 #[cfg(target_os = "macos")]
                 en.add_flag(key);
                 #[cfg(not(target_os = "macos"))]
@@ -1411,10 +1418,13 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             _ => {}
         },
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
+            // X11, uinput and macOS post one event per unit while holding the input lock.
+            // Clamp before reversing direction so i32::MIN cannot overflow.
+            const MAX_WHEEL_DELTA: i32 = 10_000;
             #[allow(unused_mut)]
-            let mut x = -evt.x;
+            let mut x = -evt.x.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
             #[allow(unused_mut)]
-            let mut y = evt.y;
+            let mut y = evt.y.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
             #[cfg(not(windows))]
             {
                 y = -y;
@@ -1527,16 +1537,6 @@ fn handle_scale(scale: i32) {
     }
 }
 
-pub fn is_enter(evt: &KeyEvent) -> bool {
-    if let Some(key_event::Union::ControlKey(ck)) = evt.union {
-        if ck.value() == ControlKey::Return.value() || ck.value() == ControlKey::NumpadEnter.value()
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 pub async fn lock_screen() {
     cfg_if::cfg_if! {
     if #[cfg(target_os = "linux")] {
@@ -1609,7 +1609,15 @@ pub fn handle_key(evt: &KeyEvent) {
 fn reset_input() {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
+        // Caps Lock may still be held for a peer. `LockModesHandler` releases it on the next
+        // key without the CapsLock modifier, but only while this record says it is down.
+        let capslock_down = VIRTUAL_INPUT_STATE
+            .as_ref()
+            .map_or(false, |input| input.capslock_down);
         VIRTUAL_INPUT_STATE = VirtualInputState::new();
+        if let Some(input) = VIRTUAL_INPUT_STATE.as_mut() {
+            input.capslock_down = capslock_down;
+        }
     }
 }
 
@@ -2628,6 +2636,8 @@ impl Drop for TemporaryMouseMoveHandle {
 lazy_static::lazy_static! {
     static ref MODIFIER_MAP: HashMap<i32, Key> = [
         (ControlKey::Alt, Key::Alt),
+        (ControlKey::Menu, Key::Alt),
+        (ControlKey::Option, Key::Option),
         (ControlKey::RAlt, Key::RightAlt),
         (ControlKey::Control, Key::Control),
         (ControlKey::RControl, Key::RightControl),

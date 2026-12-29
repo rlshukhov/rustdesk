@@ -1593,6 +1593,53 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 mod tests {
     use super::refresh_allowed;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_camera_rgba_reaches_the_video_encoder() {
+        use super::{VpxEncoderConfig, VpxVideoCodecId};
+        use base::message_proto::video_frame;
+        use scrap::{
+            codec::{EncoderApi, EncoderCfg},
+            vpxcodec::VpxEncoder,
+            Frame, PixelBuffer, Pixfmt,
+        };
+
+        const SIZE: usize = 64;
+        let rgba = [255, 0, 0, 255].repeat(SIZE * SIZE);
+        let frame = Frame::PixelBuffer(PixelBuffer::new(&rgba, Pixfmt::RGBA, SIZE, SIZE));
+        let mut encoder = VpxEncoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: SIZE as _,
+                height: SIZE as _,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            false,
+        )
+        .unwrap();
+        let (mut yuv, mut scratch) = (Vec::new(), Vec::new());
+        let input = frame.to(encoder.yuvfmt(), &mut yuv, &mut scratch).unwrap();
+        let encoded = encoder.encode_to_message(input, 0).unwrap();
+        let Some(video_frame::Union::Vp9s(encoded)) = encoded.union else {
+            panic!("expected a VP9 video frame");
+        };
+        assert!(encoded
+            .frames
+            .iter()
+            .any(|frame| frame.key && !frame.data.is_empty()));
+
+        let truncated = Frame::PixelBuffer(PixelBuffer::new(
+            &rgba[..rgba.len() - 1],
+            Pixfmt::RGBA,
+            SIZE,
+            SIZE,
+        ));
+        assert!(truncated
+            .to(encoder.yuvfmt(), &mut yuv, &mut scratch)
+            .is_err());
+    }
+
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
         // Deferred on macOS only; everywhere else a refresh is always allowed.

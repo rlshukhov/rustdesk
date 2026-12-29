@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   signing:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 5
     env:
       MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}

@@ -122,13 +122,16 @@ class MainService : Service() {
                     val peerId = jsonObject["peer_id"] as String
                     val authorized = jsonObject["authorized"] as Boolean
                     val isFileTransfer = jsonObject["is_file_transfer"] as Boolean
+                    val isPortForward = jsonObject.optString("port_forward").isNotEmpty()
                     val type = if (isFileTransfer) {
                         translate("Transfer file")
+                    } else if (isPortForward) {
+                        translate("TCP tunneling")
                     } else {
                         translate("Share screen")
                     }
                     if (authorized) {
-                        if (!isFileTransfer && !isStart) {
+                        if (!isFileTransfer && !isPortForward && !isStart) {
                             startCapture()
                         }
                         onClientAuthorizedNotification(id, type, username, peerId)
@@ -254,6 +257,7 @@ class MainService : Service() {
         val homePath = applicationContext.getExternalFilesDir(null)?.absolutePath
             ?: applicationContext.filesDir.absolutePath
         FFI.startServer(configPath, homePath, "")
+        FFI.setInputServiceOpen(InputService.isOpen)
 
         createForegroundNotification()
     }

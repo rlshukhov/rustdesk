@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show SessionID;
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_constants.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart' show showVirtualDisplayMenu;
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -53,6 +54,9 @@ class _Chat extends ChatModel {
 }
 
 class _LegacyBinding extends _ChatBinding {
+  @override
+  int versionToNumber({required String v, dynamic hint}) => 1;
+
   final keys = <(String, bool, bool)>[];
 
   @override
@@ -137,6 +141,23 @@ void main() {
   });
 
   tearDown(() => model.clear());
+
+  test('View Only hides virtual display controls until it is turned off', () {
+    platformFFI.setBindingForTesting(_LegacyBinding());
+    final ffiModel = session.ffiModel;
+    ffiModel.pi
+      ..platform = kPeerPlatformWindows
+      ..version = '1.3.0';
+    ffiModel.pi.platformAdditions.addAll({
+      kPlatformAdditionsIsInstalled: true,
+      kPlatformAdditionsIddImpl: 'rustdesk_idd',
+    });
+    expect(showVirtualDisplayMenu(session), isTrue);
+    ffiModel.setViewOnly(session.id, true);
+    expect(showVirtualDisplayMenu(session), isFalse);
+    ffiModel.setViewOnly(session.id, false);
+    expect(showVirtualDisplayMenu(session), isTrue);
+  });
 
   for (final peer in [
     kPeerPlatformWindows,

@@ -15,6 +15,8 @@ import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
+import '../mobile/widgets/android_file_transfer_setup.dart';
+import '../utils/android_documents.dart';
 import 'model.dart';
 
 const kLoginDialogTag = "LOGIN";
@@ -166,7 +168,11 @@ class ServerModel with ChangeNotifier {
             hideCmWindow();
             if (_zeroClientLengthCounter++ == 12) {
               // 6 second
-              windowManager.close();
+              if (await bind.cmStopIfIdle()) {
+                windowManager.close();
+              } else {
+                _zeroClientLengthCounter = 0;
+              }
             }
           } else {
             _zeroClientLengthCounter = 0;
@@ -189,8 +195,8 @@ class ServerModel with ChangeNotifier {
       });
     }
 
-    // Initial keyboard status is off on mobile
-    if (isMobile) {
+    // Initial keyboard status is off on iOS; Android syncs it from InputService natively.
+    if (isIOS) {
       bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
     }
   }
@@ -399,6 +405,14 @@ class ServerModel with ChangeNotifier {
         stopService();
       }
     } else {
+      if (isAndroid) {
+        try {
+          await AndroidDocuments.requireLogFolder();
+          await showAndroidFileTransferSetup(gFFI);
+        } catch (_) {
+          debugPrint('Folder setup failed; continuing service startup');
+        }
+      }
       await checkRequestNotificationPermission();
       if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
         await checkFloatingWindowPermission();
@@ -598,7 +612,9 @@ class ServerModel with ChangeNotifier {
               ? "View camera"
               : client.isTerminal
                   ? "Terminal"
-                  : "Share screen",
+                  : client.type_() == ClientType.portForward
+                      ? "TCP tunneling"
+                      : "Share screen",
       'Do you accept?',
       'android_new_connection_tip',
       () => sendLoginResponse(client, false),
@@ -638,7 +654,7 @@ class ServerModel with ChangeNotifier {
       return CustomAlertDialog(
         title:
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(translate(title)),
+          Flexible(child: Text(translate(title))),
           IconButton(onPressed: close, icon: const Icon(Icons.close))
         ]),
         content: Column(
@@ -677,7 +693,9 @@ class ServerModel with ChangeNotifier {
   void sendLoginResponse(Client client, bool res) async {
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
-      if (!client.isFileTransfer && !client.isTerminal) {
+      if (!client.isFileTransfer &&
+          !client.isTerminal &&
+          client.portForward.isEmpty) {
         parent.target?.invokeMethod("start_capture");
       }
       parent.target?.invokeMethod("cancel_notification", client.id);
