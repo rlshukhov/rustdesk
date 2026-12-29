@@ -1032,6 +1032,15 @@ jobs:
 
       - name: Install vcpkg dependencies
         run: |
+          python3 - <<'PYTHON'
+          import json, pathlib
+          p = pathlib.Path('vcpkg.json')
+          config = json.loads(p.read_text())
+          deps = [dep for dep in config['dependencies'] if not dep.get('host')]
+          next(dep for dep in deps if dep['name'] == 'ffmpeg')['platform'] = 'osx & static'
+          config['dependencies'] = deps
+          p.write_text(json.dumps(config))
+          PYTHON
           if ! $VCPKG_ROOT/vcpkg \
             install --triplet arm64-osx \
             --x-install-root="$VCPKG_ROOT/installed"; then
@@ -1044,6 +1053,10 @@ jobs:
             done
             exit 1
           fi
+          test -f "$VCPKG_ROOT/installed/arm64-osx/include/libavutil/attributes.h"
+          for lib in avcodec avutil avformat aom vpx opus yuv; do
+            lipo -verify_arch arm64 "$VCPKG_ROOT/installed/arm64-osx/lib/lib$lib.a"
+          done
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Show version information (Rust, cargo, Clang)
